@@ -69,7 +69,8 @@ jobs:
         if: steps.target.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          if grep -rq 'agy-sessions' upstream/internal/sessions/; then
+          # Only search production .go files (exclude testdata/agy-sessions and *_test.go)
+          if grep -rq --include='*.go' --exclude='*_test.go' 'agy-sessions' upstream/internal/sessions/; then
             echo "merged=true" >> "$GITHUB_OUTPUT"
             echo "Upstream ${{ steps.target.outputs.upstream_tag }} already includes agy-sessions support!"
           else
