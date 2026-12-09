@@ -1,0 +1,1407 @@
+diff --git a/internal/sessions/access.go b/internal/sessions/access.go
+index 6a508e14c4..937b9449f7 100644
+--- a/internal/sessions/access.go
++++ b/internal/sessions/access.go
+@@ -319,6 +319,15 @@ func Found() []string {
+ 		agy = append(agy, filepath.Join(d, "brain"))
+ 	}
+ 	add("agy", agy...)
++	if !slices.Contains(out, "agy") {
++		ownAgyInfo, _ := os.Stat(AgyDir())
++		for _, root := range orcaAgyRoots() {
++			if orcaAgyRootHasData(root, ownAgyInfo) {
++				out = append(out, "agy")
++				break
++			}
++		}
++	}
+ 	add("antigravity", antigravityConversations(), filepath.Join(AntigravityInsidersDir(), "conversations"))
+ 	add("gemini", geminiTmpDir())
+ 	var devin []string
+diff --git a/internal/sessions/agy.go b/internal/sessions/agy.go
+index d850e740f0..3f892e5e5c 100644
+--- a/internal/sessions/agy.go
++++ b/internal/sessions/agy.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"database/sql"
+ 	"encoding/json"
++	"errors"
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
+@@ -91,6 +92,11 @@ func agySummariesOn(dir, goos string) map[string]agySummary {
+ 		if fi, err := os.Stat(p); err == nil {
+ 			rev += strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10) + ";"
+ 		} else if p == path {
++			if errors.Is(err, os.ErrNotExist) {
++				agySummaries.Lock()
++				delete(agySummaries.read, path)
++				agySummaries.Unlock()
++			}
+ 			return nil
+ 		}
+ 	}
+@@ -230,31 +236,64 @@ func agyTranscripts(dir string) []file {
+ 
+ // agyFiles are agy's conversations on this computer, each with its row of
+ // conversation_summaries.db: rev is that row, so a title agy writes after
+-// the transcript reads the conversation again, and only that one. Cindy's
+-// isolated accounts (agySessionDirs) are listed read only: agy's usual
+-// --conversation would open its own account, not the one Cindy kept.
++// the transcript reads the conversation again, and only that one. Orca's
++// per-chat slots (orcaAgyDirs) and Cindy's isolated accounts (cindyAgyDirs)
++// are listed read only: agy's usual --conversation would open agy's own
++// folder, not the isolated store.
+ func agyFiles() []file {
+-	var out []file
+-	// Parent ids are only meaningful inside one agy data folder. Cindy may
+-	// have the same conversation id in several isolated accounts, and one
+-	// account's child may name a parent id that exists only in another.
+-	for i, dir := range agySessionDirs() {
+-		fs := agyFold(agyFilesIn(dir, runtime.GOOS))
+-		if i > 0 {
+-			prefix := cindyAgyPrefix(dir)
++	if !Reads("agy") {
++		return nil
++	}
++	ownDir := AgyDir()
++	own := agyFilesIn(ownDir, runtime.GOOS)
++
++	roots := orcaAgyRoots()
++	ownInfo, _ := os.Stat(ownDir)
++	var orcaDirs []string
++	for _, r := range roots {
++		orcaDirs = append(orcaDirs, orcaAgySlotsIn(r, ownInfo)...)
++	}
++	pruneAgySummaries(roots, orcaDirs)
++
++	var orca [][]file
++	if len(orcaDirs) > 0 {
++		orca = make([][]file, len(orcaDirs))
++		for i, dir := range orcaDirs {
++			orca[i] = dropOrcaMigrating(dir, agyFilesIn(dir, runtime.GOOS))
++		}
++		own, orca = dedupOrcaAgyFiles(ownDir, own, orcaDirs, orca)
++	}
++
++	// Parent ids are only meaningful inside one agy data folder. Isolated
++	// stores may hold the same conversation id, and one store's child may
++	// name a parent id that exists only in another.
++	out := agyFold(own)
++	for i, dir := range orcaDirs {
++		fs := agyFold(orca[i])
++		prefix := agyStorePrefix(agyStoreOrca, dir)
++		for j := range fs {
++			fs[j].readOnly = true
++			scopeAgyFile(&fs[j], prefix)
++		}
++		out = append(out, fs...)
++	}
++	if Reads("cindy") {
++		for _, dir := range cindyAgyDirs() {
++			fs := agyFold(agyFilesIn(dir, runtime.GOOS))
++			prefix := agyStorePrefix(agyStoreCindy, dir)
+ 			for j := range fs {
+ 				fs[j].readOnly = true
+-				scopeCindyAgyFile(&fs[j], prefix)
++				scopeAgyFile(&fs[j], prefix)
+ 			}
++			out = append(out, fs...)
+ 		}
+-		out = append(out, fs...)
+ 	}
+ 	return out
+ }
+ 
+-// scopeCindyAgyFile gives one isolated account's conversation and its
+-// parent a prefix, while the id in agy's summaries stays bare.
+-func scopeCindyAgyFile(f *file, prefix string) {
++// scopeAgyFile gives one isolated store's conversation and its parent a
++// prefix, while the id in agy's summaries stays bare.
++func scopeAgyFile(f *file, prefix string) {
+ 	f.key = "agy:" + prefix + strings.TrimPrefix(f.key, "agy:")
+ 	m := f.w()
+ 	if m.sid != "" {
+diff --git a/internal/sessions/cache_idle.go b/internal/sessions/cache_idle.go
+index 86717eeeb3..e8d8c4576c 100644
+--- a/internal/sessions/cache_idle.go
++++ b/internal/sessions/cache_idle.go
+@@ -107,6 +107,7 @@ func dropCache(idle time.Duration) bool {
+ 	rolloutsSeen.Clear()
+ 	forgetListsKept() // each lister's last list (~5 MB)
+ 	ccListed.Clear()  // every Claude Code file's path and key (~2 MB)
++	forgetAgySummaries()
+ 	dirent.Forget()
+ 	cacheDrops.Add(1)
+ 	return true
+diff --git a/internal/sessions/calls_agy.go b/internal/sessions/calls_agy.go
+index 0000000000..1111111111 100644
+--- a/internal/sessions/calls_agy.go
++++ b/internal/sessions/calls_agy.go
+@@ -93,11 +93,12 @@ func t3AgyDirsIn(base string) []string {
+ 	return out
+ }
+ 
+-// agySessionDirs are the folders whose conversations the Sessions page
+-// lists: agy's own (AgyDir) and each isolated account Cindy gives agy
+-// (cindyAgyDirs). The latter are read only, as their account state belongs
+-// to Cindy, and only while Cindy's sessions are read too: what is in them
+-// is Cindy's (cindyRan).
++// agySessionDirs are the individually listed agy session folders: agy's own
++// (AgyDir) and each isolated account Cindy gives agy (cindyAgyDirs). The
++// latter are read only, as their account state belongs to Cindy, and only
++// while Cindy's sessions are read too: what is in them is Cindy's (cindyRan).
++// Orca's per-chat slots are discovered via orcaAgyRoots/orcaAgyDirs so Dirs
++// can collapse them to their parent root.
+ func agySessionDirs() []string {
+ 	if !Reads("cindy") {
+ 		return []string{AgyDir()}
+@@ -112,28 +113,51 @@ func agyCallOnlyDirs() []string {
+ 	return append(dirs, t3AgyDirs()...)
+ }
+ 
+-// agyDataDirs are the folders agy keeps conversations in on this computer:
+-// those the Sessions page lists (agySessionDirs) and its ACP call sources
++// agyDataDirs are the non-Orca folders agy keeps conversations in on this
++// computer: agySessionDirs and its ACP call sources. Found also checks
++// orcaAgyRoots separately.
+ func agyDataDirs() []string { return append(agySessionDirs(), agyCallOnlyDirs()...) }
+ 
+ // agyCallFiles are each conversation's transcript_full.jsonl, in every
+-// folder agy keeps them in (agyDataDirs). A file's size and time take in
+-// its conversation's database and write-ahead log, so a model agy writes
+-// there after the step is read still reads the calls again.
++// folder agy keeps them in (AgyDir, Orca's per-chat slots, Cindy's isolated
++// accounts and ACP call sources). A file's size and time take in its
++// conversation's database and write-ahead log, so a model agy writes there
++// after the step is read still reads the calls again.
+ func agyCallFiles() []file {
+ 	if !Reads("agy") {
+ 		return nil
+ 	}
+-	var out []file
+-	for i, d := range agySessionDirs() {
+-		fs := agyTranscripts(d)
+-		if i > 0 {
+-			prefix := cindyAgyPrefix(d)
++	ownDir := AgyDir()
++	own := agyTranscripts(ownDir)
++
++	orcaDirs := orcaAgyDirs()
++	var orca [][]file
++	if len(orcaDirs) > 0 {
++		orca = make([][]file, len(orcaDirs))
++		for i, d := range orcaDirs {
++			orca[i] = dropOrcaMigrating(d, agyTranscripts(d))
++		}
++		own, orca = dedupOrcaAgyFiles(ownDir, own, orcaDirs, orca)
++	}
++
++	out := own
++	for i, d := range orcaDirs {
++		fs := orca[i]
++		prefix := agyStorePrefix(agyStoreOrca, d)
++		for j := range fs {
++			fs[j].key = "agy:" + prefix + strings.TrimPrefix(fs[j].key, "agy:")
++		}
++		out = append(out, fs...)
++	}
++	if Reads("cindy") {
++		for _, d := range cindyAgyDirs() {
++			fs := agyTranscripts(d)
++			prefix := agyStorePrefix(agyStoreCindy, d)
+ 			for j := range fs {
+ 				fs[j].key = "agy:" + prefix + strings.TrimPrefix(fs[j].key, "agy:")
+ 			}
++			out = append(out, fs...)
+ 		}
+-		out = append(out, fs...)
+ 	}
+ 	for _, d := range agyCallOnlyDirs() {
+ 		out = append(out, agyTranscripts(d)...)
+diff --git a/internal/sessions/cindy.go b/internal/sessions/cindy.go
+index 3c1ccf9888..d8daffe60d 100644
+--- a/internal/sessions/cindy.go
++++ b/internal/sessions/cindy.go
+@@ -1,8 +1,6 @@
+ package sessions
+ 
+ import (
+-	"crypto/sha256"
+-	"encoding/hex"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
+@@ -74,19 +72,6 @@ func cindyAgyDirs() []string {
+ 	return out
+ }
+ 
+-// cindyAgyPrefix keys an isolated account's conversation ids apart from
+-// agy's own and every other Cindy account. The path hash stays the same
+-// when accounts are listed in another order, while Windows' case-insensitive
+-// paths name one store.
+-func cindyAgyPrefix(dir string) string {
+-	name := filepath.Clean(dir)
+-	if runtime.GOOS == "windows" {
+-		name = strings.ToLower(name)
+-	}
+-	sum := sha256.Sum256([]byte(name))
+-	return "cindy-" + hex.EncodeToString(sum[:8]) + "-"
+-}
+-
+ func cindyFiles() []file { return cindyFilesIn(cindySessionDirs()) }
+ 
+ // cindyFilesIn are the Pi sessions in Cindy's session folders, and those
+diff --git a/internal/sessions/orca_agy.go b/internal/sessions/orca_agy.go
+new file mode 100644
+index 0000000000..29b81f375b
+--- /dev/null
++++ b/internal/sessions/orca_agy.go
+@@ -0,0 +1,505 @@
++package sessions
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"runtime"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/yetone/magpie/internal/dirent"
++)
++
++// Orca (orca.dev, v1.4.295+) launches each Antigravity CLI chat with its own
++// --app-data-dir slot: <userData>/agy-sessions/<32-char sha256 hex>, under the
++// user's config folder (~/Library/Application Support/orca on macOS,
++// %APPDATA%\orca on Windows, $XDG_CONFIG_HOME/orca or ~/.config/orca on
++// Linux). When userData and ~/.gemini sit on different drives on Windows so a
++// relative --app-data-dir cannot cross volumes, Orca falls back to
++// ~/.gemini/sessions/<32-char sha256 hex>. Each slot keeps the same brain/,
++// conversations/ and conversation_summaries.db layout as AgyDir.
++//
++// When Orca resumes a legacy conversation from ~/.gemini/antigravity-cli, it
++// copies brain/<id> and conversations/<id>.db into the chat's slot behind a
++// conversations/<id>.db.migrating marker and removes the source on commit.
++// Conversations with an active .db.migrating marker are skipped, and any
++// conversation whose native ID exists in both AgyDir and Orca slots (or across
++// slots) is deduplicated to the fresher/more complete copy so Sessions and
++// Usage never double-count it (#9420).
++
++type agyStoreKind int
++
++const (
++	agyStoreOwn agyStoreKind = iota
++	agyStoreOrca
++	agyStoreCindy
++)
++
++// agyStorePrefix keys an isolated agy store's conversation ids apart from
++// agy's own and every other isolated store. The path hash stays the same when
++// stores are listed in another order, while Windows' case-insensitive paths
++// name one store.
++func agyStorePrefix(kind agyStoreKind, dir string) string {
++	var tag string
++	switch kind {
++	case agyStoreOrca:
++		tag = "orca"
++	case agyStoreCindy:
++		tag = "cindy"
++	default:
++		return ""
++	}
++	name := filepath.Clean(dir)
++	if runtime.GOOS == "windows" {
++		name = strings.ToLower(name)
++	}
++	sum := sha256.Sum256([]byte(name))
++	return tag + "-" + hex.EncodeToString(sum[:8]) + "-"
++}
++
++type orcaAgyRoot struct {
++	dir      string
++	hexSlots bool // ~/.gemini/sessions fallback: only 32-hex slot directories
++}
++
++// orcaAgyRoots are the parent directories under which Orca stores per-chat agy
++// slots.
++func orcaAgyRoots() []orcaAgyRoot {
++	var out []orcaAgyRoot
++	add := func(dir string, hexSlots bool) {
++		if dir == "" {
++			return
++		}
++		for _, prev := range out {
++			if sameDir(prev.dir, dir) {
++				return
++			}
++		}
++		out = append(out, orcaAgyRoot{dir: dir, hexSlots: hexSlots})
++	}
++	if cfg, err := os.UserConfigDir(); err == nil && cfg != "" {
++		add(filepath.Join(cfg, "orca", "agy-sessions"), false)
++		// On case-sensitive filesystems, also check Orca's productName casing
++		// if it exists as a separate folder.
++		if runtime.GOOS != "windows" {
++			if alt := filepath.Join(cfg, "Orca", "agy-sessions"); dirOK(alt) {
++				add(alt, false)
++			}
++		}
++	}
++	if home, err := os.UserHomeDir(); err == nil && home != "" {
++		add(filepath.Join(home, ".gemini", "sessions"), true)
++	}
++	return out
++}
++
++// isOrcaSlotHash reports whether name is Orca's 32-character lowercase hex
++// chat-slot hash (the first 16 bytes of SHA-256).
++func isOrcaSlotHash(name string) bool {
++	if len(name) != 32 {
++		return false
++	}
++	for i := range len(name) {
++		c := name[i]
++		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
++			return false
++		}
++	}
++	return true
++}
++
++// agyStoreHasData reports whether dir contains an agy brain folder or summary
++// database, filtering out newly initialized or unrelated directories.
++func agyStoreHasData(dir string) bool {
++	return dirOK(filepath.Join(dir, "brain")) || fileExists(filepath.Join(dir, "conversation_summaries.db"))
++}
++
++func orcaAgySlotValid(root orcaAgyRoot, entry os.DirEntry, ownInfo os.FileInfo) (string, bool) {
++	if !dirent.IsFolder(root.dir, entry) {
++		return "", false
++	}
++	if root.hexSlots && !isOrcaSlotHash(entry.Name()) {
++		return "", false
++	}
++	slot := filepath.Join(root.dir, entry.Name())
++	if !agyStoreHasData(slot) {
++		return "", false
++	}
++	if ownInfo != nil && entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
++		if fi, err := os.Stat(slot); err == nil && os.SameFile(ownInfo, fi) {
++			return "", false
++		}
++	}
++	return slot, true
++}
++
++func orcaAgySlotsIn(root orcaAgyRoot, ownInfo os.FileInfo) []string {
++	entries, err := os.ReadDir(root.dir)
++	if err != nil {
++		return nil
++	}
++	var out []string
++	for _, entry := range entries {
++		if slot, ok := orcaAgySlotValid(root, entry, ownInfo); ok {
++			out = append(out, slot)
++		}
++	}
++	return out
++}
++
++// orcaAgyRootHasData reports whether root contains at least one valid Orca agy
++// slot, stopping at the first match so Dirs and Found stay cheap.
++func orcaAgyRootHasData(root orcaAgyRoot, ownInfo os.FileInfo) bool {
++	entries, err := os.ReadDir(root.dir)
++	if err != nil {
++		return false
++	}
++	for _, entry := range entries {
++		if _, ok := orcaAgySlotValid(root, entry, ownInfo); ok {
++			return true
++		}
++	}
++	return false
++}
++
++// orcaAgyDirs are the per-chat agy data folders Orca keeps conversations in.
++func orcaAgyDirs() []string {
++	ownInfo, _ := os.Stat(AgyDir())
++	var out []string
++	for _, root := range orcaAgyRoots() {
++		out = append(out, orcaAgySlotsIn(root, ownInfo)...)
++	}
++	return out
++}
++
++// orcaMigratingIDs are the conversation IDs that currently have an in-flight
++// Orca migration marker (<dir>/conversations/<id>.db.migrating).
++func orcaMigratingIDs(dir string) map[string]bool {
++	entries, err := os.ReadDir(filepath.Join(dir, "conversations"))
++	if err != nil {
++		return nil
++	}
++	var out map[string]bool
++	for _, e := range entries {
++		if id, ok := strings.CutSuffix(e.Name(), ".db.migrating"); ok && id != "" && !e.IsDir() {
++			if out == nil {
++				out = map[string]bool{}
++			}
++			out[id] = true
++		}
++	}
++	return out
++}
++
++// dropOrcaMigrating removes conversations in an Orca slot that currently have
++// a .db.migrating marker, along with any subagent whose ancestor is migrating.
++func dropOrcaMigrating(dir string, fs []file) []file {
++	if len(fs) == 0 {
++		return fs
++	}
++	migrating := orcaMigratingIDs(dir)
++	if len(migrating) == 0 {
++		return fs
++	}
++	var rows map[string]agySummary
++	var rowsLoaded bool
++	parentOf := func(f file, id string) string {
++		if a := f.m().agy; a != nil {
++			return a.Parent
++		}
++		if !rowsLoaded {
++			rows = agySummariesOn(dir, runtime.GOOS)
++			rowsLoaded = true
++		}
++		return rows[id].Parent
++	}
++	return slices.DeleteFunc(fs, func(f file) bool {
++		id := strings.TrimPrefix(f.key, "agy:")
++		if migrating[id] {
++			return true
++		}
++		p := parentOf(f, id)
++		for n := 0; p != "" && n < 64; n++ {
++			if migrating[p] {
++				return true
++			}
++			if !rowsLoaded {
++				rows = agySummariesOn(dir, runtime.GOOS)
++				rowsLoaded = true
++			}
++			p = rows[p].Parent
++		}
++		return false
++	})
++}
++
++// dedupOrcaAgyFiles resolves duplicate native conversation IDs that coexist in
++// AgyDir (store 0) and one or more Orca slots (stores 1..n), or across Orca
++// slots. Inputs must still have bare "agy:<id>" keys and unaugmented transcript
++// sizes (before agyFold, scopeAgyFile and agyCallStat) so agyFiles and
++// agyCallFiles pick the same winning store for every conversation.
++func dedupOrcaAgyFiles(ownDir string, own []file, orcaDirs []string, orca [][]file) ([]file, [][]file) {
++	if len(orca) == 0 {
++		return own, orca
++	}
++	firstStore := make(map[string]int, len(own))
++	var dupIDs map[string]bool
++	mark := func(storeIdx int, fs []file) {
++		for _, f := range fs {
++			id := strings.TrimPrefix(f.key, "agy:")
++			if prev, seen := firstStore[id]; seen {
++				if prev != storeIdx {
++					if dupIDs == nil {
++						dupIDs = map[string]bool{}
++					}
++					dupIDs[id] = true
++				}
++			} else {
++				firstStore[id] = storeIdx
++			}
++		}
++	}
++	mark(0, own)
++	for i, fs := range orca {
++		mark(i+1, fs)
++	}
++	if len(dupIDs) == 0 {
++		return own, orca
++	}
++
++	type cand struct {
++		store int
++		f     file
++	}
++	cands := make(map[string][]cand, len(dupIDs))
++	collect := func(storeIdx int, fs []file) {
++		for _, f := range fs {
++			id := strings.TrimPrefix(f.key, "agy:")
++			if dupIDs[id] {
++				cands[id] = append(cands[id], cand{store: storeIdx, f: f})
++			}
++		}
++	}
++	collect(0, own)
++	for i, fs := range orca {
++		collect(i+1, fs)
++	}
++
++	strictWinner := make(map[string]int, len(dupIDs))
++	tied := map[string][]cand{}
++	for id, cs := range cands {
++		best := []cand{cs[0]}
++		for _, c := range cs[1:] {
++			cmp := agyCandCompare(c.f, best[0].f)
++			if cmp > 0 {
++				best = []cand{c}
++			} else if cmp == 0 {
++				best = append(best, c)
++			}
++		}
++		if len(best) == 1 {
++			strictWinner[id] = best[0].store
++		} else {
++			tied[id] = best
++		}
++	}
++
++	winner := make(map[string]int, len(dupIDs))
++	for id, w := range strictWinner {
++		winner[id] = w
++	}
++
++	if len(tied) > 0 {
++		dirOf := func(storeIdx int) string {
++			if storeIdx == 0 {
++				return ownDir
++			}
++			return orcaDirs[storeIdx-1]
++		}
++		sumCache := map[int]map[string]agySummary{}
++		parentIn := func(storeIdx int, f file, id string) string {
++			if a := f.m().agy; a != nil && safeID.MatchString(a.Parent) {
++				return a.Parent
++			}
++			rows, ok := sumCache[storeIdx]
++			if !ok {
++				rows = agySummariesOn(dirOf(storeIdx), runtime.GOOS)
++				sumCache[storeIdx] = rows
++			}
++			if p := rows[id].Parent; safeID.MatchString(p) {
++				return p
++			}
++			return ""
++		}
++		// Resolve ancestors against strictWinner and unique-store IDs only, so
++		// tie resolution does not depend on map iteration order.
++		settledStore := func(id string) (int, bool) {
++			if w, ok := strictWinner[id]; ok {
++				return w, true
++			}
++			if !dupIDs[id] {
++				if s, ok := firstStore[id]; ok {
++					return s, true
++				}
++			}
++			return 0, false
++		}
++		for id, best := range tied {
++			picked := -1
++			for _, c := range best {
++				p := parentIn(c.store, c.f, id)
++				for n := 0; p != "" && n < 64; n++ {
++					if s, ok := settledStore(p); ok {
++						if slices.ContainsFunc(best, func(x cand) bool { return x.store == s }) {
++							picked = s
++						}
++						break
++					}
++					p = parentIn(c.store, file{}, p)
++				}
++				if picked >= 0 {
++					break
++				}
++			}
++			if picked < 0 {
++				chosen := best[0]
++				for _, c := range best[1:] {
++					if agyTieBetter(c.store, c.f, chosen.store, chosen.f) {
++						chosen = c
++					}
++				}
++				picked = chosen.store
++			}
++			winner[id] = picked
++		}
++	}
++
++	filter := func(storeIdx int, fs []file) []file {
++		return slices.DeleteFunc(fs, func(f file) bool {
++			id := strings.TrimPrefix(f.key, "agy:")
++			w, dup := winner[id]
++			return dup && w != storeIdx
++		})
++	}
++	own = filter(0, own)
++	for i := range orca {
++		orca[i] = filter(i+1, orca[i])
++	}
++	return own, orca
++}
++
++// agyCandCompare compares two files for the same native agy conversation ID by
++// completeness: a transcript beats a row-only database; between transcripts a
++// larger file wins (agy appends JSONL steps) and, on equal size, one whose
++// conversations/<id>.db is still present wins because it carries step models
++// and timings; between row-only databases newer summary Last then larger size
++// wins.
++func agyCandCompare(a, b file) int {
++	aRow, bRow := agyRowOnly(a.path), agyRowOnly(b.path)
++	if aRow != bRow {
++		if !aRow {
++			return 1
++		}
++		return -1
++	}
++	if !aRow {
++		if a.size != b.size {
++			if a.size > b.size {
++				return 1
++			}
++			return -1
++		}
++		aDB, bDB := fileExists(agyConversationDB(a.path)), fileExists(agyConversationDB(b.path))
++		if aDB != bDB {
++			if aDB {
++				return 1
++			}
++			return -1
++		}
++		return 0
++	}
++	var aLast, bLast time.Time
++	if a.m().agy != nil {
++		aLast = a.m().agy.Last
++	}
++	if b.m().agy != nil {
++		bLast = b.m().agy.Last
++	}
++	if !aLast.Equal(bLast) {
++		if aLast.After(bLast) {
++			return 1
++		}
++		return -1
++	}
++	if a.size != b.size {
++		if a.size > b.size {
++			return 1
++		}
++		return -1
++	}
++	return 0
++}
++
++// agyTieBetter breaks a completeness tie between two stores: AgyDir (store 0)
++// beats an Orca slot so an unmodified copy keeps the user's writable original;
++// between two Orca slots, newer mtime wins, then lower store index.
++func agyTieBetter(storeA int, a file, storeB int, b file) bool {
++	if storeA == 0 && storeB != 0 {
++		return true
++	}
++	if storeB == 0 && storeA != 0 {
++		return false
++	}
++	if !a.mod.Equal(b.mod) {
++		return a.mod.After(b.mod)
++	}
++	return storeA < storeB
++}
++
++// pruneAgySummaries evicts cached conversation_summaries.db rows for deleted
++// Orca per-chat slots so agySummaries.read stays bounded as chats come and go.
++func pruneAgySummaries(roots []orcaAgyRoot, liveDirs []string) {
++	if len(roots) == 0 {
++		return
++	}
++	agySummaries.Lock()
++	defer agySummaries.Unlock()
++	if len(agySummaries.read) == 0 {
++		return
++	}
++	live := make(map[string]bool, len(liveDirs))
++	for _, d := range liveDirs {
++		p := filepath.Join(d, "conversation_summaries.db")
++		if runtime.GOOS == "windows" {
++			p = strings.ToLower(p)
++		}
++		live[p] = true
++	}
++	prefixes := make([]string, 0, len(roots))
++	for _, r := range roots {
++		p := filepath.Clean(r.dir) + string(filepath.Separator)
++		if runtime.GOOS == "windows" {
++			p = strings.ToLower(p)
++		}
++		prefixes = append(prefixes, p)
++	}
++	for path := range agySummaries.read {
++		cmp := path
++		if runtime.GOOS == "windows" {
++			cmp = strings.ToLower(cmp)
++		}
++		if live[cmp] {
++			continue
++		}
++		for _, pref := range prefixes {
++			if strings.HasPrefix(cmp, pref) {
++				delete(agySummaries.read, path)
++				break
++			}
++		}
++	}
++}
+diff --git a/internal/sessions/orca_agy_test.go b/internal/sessions/orca_agy_test.go
+new file mode 100644
+index 0000000000..2131ce0c7e
+--- /dev/null
++++ b/internal/sessions/orca_agy_test.go
+@@ -0,0 +1,616 @@
++package sessions
++
++import (
++	"database/sql"
++	"os"
++	"path/filepath"
++	"runtime"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++)
++
++func orcaConfigAgyRoot(t *testing.T) string {
++	t.Helper()
++	cfg, err := os.UserConfigDir()
++	if err != nil {
++		t.Fatalf("os.UserConfigDir: %v", err)
++	}
++	return filepath.Join(cfg, "orca", "agy-sessions")
++}
++
++func appendAgyTurn(t *testing.T, transcript string) {
++	t.Helper()
++	more := `{"step_index":99,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-25T10:05:00Z","content":"<USER_REQUEST>\nfollow up in orca\n</USER_REQUEST>"}` + "\n" +
++		`{"step_index":100,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-25T10:05:02Z","input_tokens":222,"cache_read_tokens":111,"output_tokens":33,"content":"orca reply"}` + "\n"
++	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.WriteString(more); err != nil {
++		f.Close()
++		t.Fatal(err)
++	}
++	if err := f.Close(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// #9420 (Eason412): Orca v1.4.295+ launches each Antigravity CLI chat with its
++// own --app-data-dir under <userConfigDir>/orca/agy-sessions/<hash>. Sessions,
++// Usage calls, Memory content, Stats and Found must discover them under the
++// agy agent with a distinct orca- prefix and read-only semantics.
++func TestOrcaAgySessionsAndCalls(t *testing.T) {
++	setup(t)
++	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++	root := orcaConfigAgyRoot(t)
++	slot1 := filepath.Join(root, "09cb867ced9a7618dd233a4d6110b71d")
++	copyTree(t, "testdata/agy-sessions", slot1)
++
++	// Also verify symlinked slot folders are discovered (dirent.IsFolder).
++	slot2Target := filepath.Join(t.TempDir(), "linked-slot")
++	copyTree(t, "testdata/agy", slot2Target)
++	slot2 := filepath.Join(root, "1d5c3dfcee10f9470a51383339693074")
++	if runtime.GOOS != "windows" {
++		if err := os.Symlink(slot2Target, slot2); err != nil {
++			t.Fatal(err)
++		}
++	} else {
++		copyTree(t, "testdata/agy", slot2)
++	}
++	Reset()
++
++	ss := List(0)
++	if n := count(ss, "agy"); n != 5 {
++		t.Fatalf("want 5 agy sessions from Orca slots, got %d: %+v", n, ss)
++	}
++	for _, id := range []string{
++		agyTwoTurns,
++		agyRead,
++		agyNoRow,
++		"2b0e6c1a-1d3e-4f6a-9a51-0f1c2d3e4f5a",
++		"8ac63d53-9162-4a29-af29-bda3428931ae",
++	} {
++		s := findAgyConversation(t, ss, id)
++		if !strings.HasPrefix(s.ID, "orca-") || strings.HasPrefix(s.ID, "cindy-") {
++			t.Errorf("Orca session %s got wrong prefix: %q", id, s.ID)
++		}
++		if s.App != "" {
++			t.Errorf("Orca session %s got App = %q, want empty (agy)", s.ID, s.App)
++		}
++		if !s.ReadOnly || s.Resume != "" {
++			t.Errorf("Orca session %s is not read-only: readOnly=%v resume=%q", s.ID, s.ReadOnly, s.Resume)
++		}
++	}
++
++	// Read transcript and verify managed deletion is refused as read-only.
++	readSess := findAgyConversation(t, ss, agyRead)
++	tr, err := TranscriptOf(readSess)
++	if err != nil || len(tr.Parts) == 0 {
++		t.Fatalf("TranscriptOf(%s): %+v, %v", readSess.ID, tr.Parts, err)
++	}
++	ageTree(slot1)
++	if m, ok := findManaged(ListAgent("agy"), readSess.ID); !ok || m.Deletable {
++		t.Fatalf("managed Orca session = %+v (ok=%v), want Deletable=false", m, ok)
++	}
++	if _, err := Delete("agy", readSess.ID); err == nil || !strings.Contains(err.Error(), "read only") {
++		t.Fatalf("Delete Orca session = %v, want read-only error", err)
++	}
++
++	// Usage calls and ContentOf (both with File set and via agyTranscriptOf fallback).
++	calls := Calls(time.Time{})
++	var orcaCalls []Call
++	for _, c := range calls {
++		if c.Agent == "agy" {
++			orcaCalls = append(orcaCalls, c)
++		}
++		if c.Agent == "cindy" {
++			t.Errorf("Orca agy call misattributed to cindy: %+v", c)
++		}
++	}
++	if len(orcaCalls) == 0 {
++		t.Fatalf("no agy calls found from Orca slots; all calls: %+v", calls)
++	}
++	hasCall := func(convID string) (Call, bool) {
++		for _, c := range orcaCalls {
++			if agyConversationIDIs(c.Session, convID) {
++				return c, true
++			}
++		}
++		return Call{}, false
++	}
++	for _, id := range []string{agyTwoTurns, agyRead, "8ac63d53-9162-4a29-af29-bda3428931ae", "2b0e6c1a-1d3e-4f6a-9a51-0f1c2d3e4f5a"} {
++		c, ok := hasCall(id)
++		if !ok {
++			t.Fatalf("missing call for Orca conversation %s in %+v", id, orcaCalls)
++		}
++		if !strings.HasPrefix(c.Session, "orca-") || !strings.HasPrefix(c.Msg, "agy:orca-") {
++			t.Errorf("Orca call %s has wrong prefix: session=%q msg=%q", id, c.Session, c.Msg)
++		}
++		if !CallHasContent(c) {
++			t.Errorf("CallHasContent(%+v) = false", c)
++		}
++		if id == "2b0e6c1a-1d3e-4f6a-9a51-0f1c2d3e4f5a" {
++			// agy 1.2.16 fixture records token counts without message content.
++			continue
++		}
++		got, err := ContentOf(c)
++		if err != nil || len(got.Input)+len(got.Output) == 0 {
++			t.Errorf("ContentOf(%s): %+v, %v", c.Session, got, err)
++		}
++		cNoFile := c
++		cNoFile.File = ""
++		if got2, err := ContentOf(cNoFile); err != nil || len(got2.Input)+len(got2.Output) == 0 {
++			t.Errorf("ContentOf without File (%s): %+v, %v", c.Session, got2, err)
++		}
++	}
++
++	// Stats and Found.
++	st := StatsFor(0)
++	if !slices.ContainsFunc(st.Sessions, func(s Summary) bool { return s.Agent == "agy" && strings.HasPrefix(s.ID, "orca-") }) {
++		t.Errorf("StatsFor missing Orca agy sessions: %+v", st.Sessions)
++	}
++	if found := Found(); !slices.Contains(found, "agy") {
++		t.Errorf("Found() = %v, want agy for Orca slots", found)
++	}
++
++	// Gate: controlled by Reads("agy"), independent of Reads("cindy").
++	readsAllInTests = false
++	forgetSettled()
++	t.Cleanup(func() { readsAllInTests = true; forgetSettled(); Reset() })
++
++	if err := SetReads(new(bool), map[string]bool{"agy": false, "cindy": true}); err != nil {
++		t.Fatal(err)
++	}
++	if n := count(List(0), "agy"); n != 0 {
++		t.Errorf("agy off: listed %d Orca sessions, want 0", n)
++	}
++	for _, c := range Calls(time.Time{}) {
++		if c.Agent == "agy" {
++			t.Errorf("agy off: read Orca call %+v", c)
++		}
++	}
++
++	if err := SetReads(new(bool), map[string]bool{"agy": true, "cindy": false}); err != nil {
++		t.Fatal(err)
++	}
++	if n := count(List(0), "agy"); n != 5 {
++		t.Errorf("agy on, cindy off: listed %d Orca sessions, want 5", n)
++	}
++}
++
++// Orca creates one directory per chat; Dirs() must report the parent
++// orca/agy-sessions directory once rather than every slot directory, and omit
++// it when no slot holds agy data.
++func TestOrcaAgyDirsCollapsed(t *testing.T) {
++	setup(t)
++	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++	root := orcaConfigAgyRoot(t)
++
++	// Empty slot (only conversations/, no brain/ or conversation_summaries.db):
++	// neither Dirs() nor Found() should advertise Orca yet.
++	emptySlot := filepath.Join(root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
++	if err := os.MkdirAll(filepath.Join(emptySlot, "conversations"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	Reset()
++	if slices.ContainsFunc(Dirs(), func(d string) bool { return sameDir(d, root) || sameDir(d, emptySlot) }) {
++		t.Fatalf("Dirs() included empty Orca root/slot: %v", Dirs())
++	}
++	if slices.Contains(Found(), "agy") {
++		t.Fatalf("Found() = %v, want no agy for empty Orca slot", Found())
++	}
++
++	slot1 := filepath.Join(root, "09cb867ced9a7618dd233a4d6110b71d")
++	slot2 := filepath.Join(root, "1d5c3dfcee10f9470a51383339693074")
++	copyTree(t, "testdata/agy-sessions", slot1)
++	copyTree(t, "testdata/agy", slot2)
++	Reset()
++
++	dirs := Dirs()
++	rootMatches := 0
++	for _, d := range dirs {
++		if sameDir(d, root) {
++			rootMatches++
++		}
++		if sameDir(d, slot1) || sameDir(d, slot2) || sameDir(d, emptySlot) {
++			t.Errorf("Dirs() leaked individual Orca slot %s: %v", d, dirs)
++		}
++	}
++	if rootMatches != 1 {
++		t.Errorf("Dirs() = %v, want parent %s exactly once (got %d)", dirs, root, rootMatches)
++	}
++}
++
++// Subagent folding happens inside each Orca slot independently: subagents fold
++// under their parent in the same slot, and a child whose parent exists only in
++// another slot stays separate.
++func TestOrcaAgySubagentsScopedToSlot(t *testing.T) {
++	setup(t)
++	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++	root := orcaConfigAgyRoot(t)
++	slot1 := filepath.Join(root, "09cb867ced9a7618dd233a4d6110b71d")
++	slot2 := filepath.Join(root, "1d5c3dfcee10f9470a51383339693074")
++
++	copyTree(t, "testdata/agy-sessions", slot1)
++	putAgySubagents(t, slot1)
++
++	// Put a child in slot2 whose parent (agyTwoTurns) only exists in slot1.
++	const foreignChild = "3b4c5d6e-7f80-4192-a3b4-c5d6e7f80910"
++	copyTree(t, "testdata/agy-sessions", slot2)
++	if err := os.RemoveAll(filepath.Join(slot2, "brain", agyTwoTurns)); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.RemoveAll(filepath.Join(slot2, "brain", agyRead)); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.RemoveAll(filepath.Join(slot2, "brain", agyNoRow)); err != nil {
++		t.Fatal(err)
++	}
++	db, err := sql.Open("sqlite", filepath.Join(slot2, "conversation_summaries.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := db.Exec(`DELETE FROM conversation_summaries`); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := db.Exec(`INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, workspace_uris, last_user_input_time, agent_name, parent_conversation_id, nesting_depth) VALUES (?, 'Cross-slot child', '2026-10-25 09:49:50+00:00', '["file:///work/slot2"]', '2026-10-25 09:49:47+00:00', 'explorer', ?, 1)`, foreignChild, agyTwoTurns); err != nil {
++		t.Fatal(err)
++	}
++	db.Close()
++	foreignPath := writeCindyAgyConversation(t, slot2, foreignChild, "child in slot2")
++	Reset()
++
++	ss := List(0)
++	two := findAgyConversation(t, ss, agyTwoTurns)
++	if !strings.HasPrefix(two.ID, "orca-") {
++		t.Fatalf("slot1 parent ID = %q, want orca- prefix", two.ID)
++	}
++	if len(two.Subagents) != 2 {
++		t.Fatalf("slot1 parent subagents = %+v, want 2 (child + grandchild)", two.Subagents)
++	}
++	prefix := strings.TrimSuffix(two.ID, agyTwoTurns)
++	byID := map[string]Subagent{}
++	for _, sa := range two.Subagents {
++		byID[sa.ID] = sa
++	}
++	c, ok := byID[prefix+agyChild]
++	if !ok || c.Parent != "" || c.Kind != "explorer" {
++		t.Fatalf("slot1 child subagent = %+v (ok=%v)", c, ok)
++	}
++	g, ok := byID[prefix+agyGrandchild]
++	if !ok || g.Parent != prefix+agyChild {
++		t.Fatalf("slot1 grandchild subagent = %+v (ok=%v)", g, ok)
++	}
++	if tr, err := SubagentTranscript(two, prefix+agyChild); err != nil || len(tr.Parts) == 0 {
++		t.Fatalf("SubagentTranscript(%s): %+v, %v", prefix+agyChild, tr.Parts, err)
++	}
++
++	// slot2's child must NOT fold into slot1's parent.
++	fc, ok := sessionAtPath(ss, foreignPath)
++	if !ok || !strings.HasPrefix(fc.ID, "orca-") || !agyConversationIDIs(fc.ID, foreignChild) {
++		t.Fatalf("slot2 child not listed on its own: %+v (ok=%v)", fc, ok)
++	}
++}
++
++// Orca migrates legacy conversations on demand from ~/.gemini/antigravity-cli
++// into an Orca slot using a <id>.db.migrating marker, and both copies can
++// coexist if source changed or copy was kept. In-flight migrations must be
++// skipped, and coexisting copies must be deduplicated across Sessions and Calls
++// keeping the fresher/more complete copy and keeping subagents with their parent.
++func TestOrcaAgyMigrationAndDedup(t *testing.T) {
++	t.Run("migrating marker skipped", func(t *testing.T) {
++		setup(t)
++		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++		ownDir := AgyDir()
++		slot := filepath.Join(orcaConfigAgyRoot(t), "2892c44c710b4d49a3a8bc96dd86429a")
++		copyTree(t, "testdata/agy-sessions", ownDir)
++		copyTree(t, "testdata/agy-sessions", slot)
++
++		// Make slot's copy of agyRead larger, AND mark it migrating: the
++		// migrating marker must win and keep AgyDir's intact copy instead.
++		slotRead := filepath.Join(slot, "brain", agyRead, ".system_generated", "logs", "transcript_full.jsonl")
++		appendAgyTurn(t, slotRead)
++		// Add a conversation that exists ONLY in the slot, marked migrating.
++		const onlyMigrating = "4d5e6f70-8192-4a0b-b1c2-d3e4f5061728"
++		writeCindyAgyConversation(t, slot, onlyMigrating, "partial migrating chat")
++
++		os.MkdirAll(filepath.Join(slot, "conversations"), 0o755)
++		markerRead := filepath.Join(slot, "conversations", agyRead+".db.migrating")
++		markerOnly := filepath.Join(slot, "conversations", onlyMigrating+".db.migrating")
++		if err := os.WriteFile(markerRead, nil, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(markerOnly, nil, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		Reset()
++
++		ss := List(0)
++		if n := count(ss, "agy"); n != 3 {
++			t.Fatalf("while migrating: want 3 agy sessions, got %d: %+v", n, ss)
++		}
++		s := findAgyConversation(t, ss, agyRead)
++		if s.ID != agyRead {
++			t.Fatalf("while migrating: agyRead came from %q, want AgyDir bare ID", s.ID)
++		}
++		if slices.ContainsFunc(ss, func(x Session) bool { return agyConversationIDIs(x.ID, onlyMigrating) }) {
++			t.Fatal("while migrating: listed migrating-only conversation")
++		}
++		for _, c := range Calls(time.Time{}) {
++			if c.Agent == "agy" && (agyConversationIDIs(c.Session, onlyMigrating) || (agyConversationIDIs(c.Session, agyRead) && c.Session != agyRead)) {
++				t.Errorf("while migrating: leaked call %+v", c)
++			}
++		}
++
++		// Commit migration (remove markers): onlyMigrating appears, and
++		// agyRead switches to the larger Orca copy, still counted ONCE.
++		if err := os.Remove(markerRead); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Remove(markerOnly); err != nil {
++			t.Fatal(err)
++		}
++		Reset()
++
++		ss = List(0)
++		if n := count(ss, "agy"); n != 4 {
++			t.Fatalf("after commit: want 4 agy sessions, got %d: %+v", n, ss)
++		}
++		s = findAgyConversation(t, ss, agyRead)
++		if !strings.HasPrefix(s.ID, "orca-") || s.Tokens.Input != 3222 {
++			t.Fatalf("after commit: agyRead = %+v, want Orca copy with 3222 input tokens", s)
++		}
++		findAgyConversation(t, ss, onlyMigrating)
++	})
++
++	t.Run("dedup prefers fresher copy and keeps equal copy on AgyDir", func(t *testing.T) {
++		setup(t)
++		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++		ownDir := AgyDir()
++		slot := filepath.Join(orcaConfigAgyRoot(t), "29507a7d983be6f6566cc423a7b79e69")
++		copyTree(t, "testdata/agy-sessions", ownDir)
++		copyTree(t, "testdata/agy-sessions", slot)
++
++		// Bump mtime of slot's identical agyTwoTurns copy (as fs.cp does):
++		// same size + same DB presence must still keep AgyDir's writable copy.
++		slotTwo := filepath.Join(slot, "brain", agyTwoTurns, ".system_generated", "logs", "transcript_full.jsonl")
++		future := time.Now().Add(time.Hour)
++		if err := os.Chtimes(slotTwo, future, future); err != nil {
++			t.Fatal(err)
++		}
++
++		// Append a turn in Orca for agyRead: Orca's larger copy must win.
++		slotRead := filepath.Join(slot, "brain", agyRead, ".system_generated", "logs", "transcript_full.jsonl")
++		appendAgyTurn(t, slotRead)
++
++		// Simulate commit removing AgyDir's .db for agyNoRow while leaving its
++		// brain/ behind, with slot holding the .db: equal transcript size but
++		// slot has the .db so slot must win.
++		os.MkdirAll(filepath.Join(slot, "conversations"), 0o755)
++		if err := os.WriteFile(filepath.Join(slot, "conversations", agyNoRow+".db"), []byte("SQLite format 3\x00"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		Reset()
++
++		ss := List(0)
++		if n := count(ss, "agy"); n != 3 {
++			t.Fatalf("want 3 deduplicated agy sessions, got %d: %+v", n, ss)
++		}
++		two := findAgyConversation(t, ss, agyTwoTurns)
++		if two.ID != agyTwoTurns || two.ReadOnly {
++			t.Errorf("unchanged copy agyTwoTurns = %+v, want writable AgyDir copy", two)
++		}
++		read := findAgyConversation(t, ss, agyRead)
++		if !strings.HasPrefix(read.ID, "orca-") || !read.ReadOnly || read.Tokens.Input != 3222 {
++			t.Errorf("continued copy agyRead = %+v, want Orca copy with 3222 input tokens", read)
++		}
++		noRow := findAgyConversation(t, ss, agyNoRow)
++		if !strings.HasPrefix(noRow.ID, "orca-") {
++			t.Errorf("db-bearing copy agyNoRow = %+v, want Orca copy", noRow)
++		}
++
++		// Calls must match the exact same winners with zero double-counting.
++		var readCalls, twoCalls, noRowCalls int
++		for _, c := range Calls(time.Time{}) {
++			if c.Agent != "agy" {
++				continue
++			}
++			switch {
++			case agyConversationIDIs(c.Session, agyTwoTurns):
++				if c.Session != agyTwoTurns {
++					t.Errorf("agyTwoTurns call came from %q, want AgyDir", c.Session)
++				}
++				twoCalls++
++			case agyConversationIDIs(c.Session, agyRead):
++				if !strings.HasPrefix(c.Session, "orca-") {
++					t.Errorf("agyRead call came from %q, want Orca", c.Session)
++				}
++				readCalls++
++			case agyConversationIDIs(c.Session, agyNoRow):
++				if !strings.HasPrefix(c.Session, "orca-") {
++					t.Errorf("agyNoRow call came from %q, want Orca", c.Session)
++				}
++				noRowCalls++
++			}
++		}
++		// agyTwoTurns has 2 model steps; agyRead had 2 + 1 appended = 3; agyNoRow has 2.
++		if twoCalls != 2 || readCalls != 3 || noRowCalls != 2 {
++			t.Errorf("call counts = (two=%d, read=%d, noRow=%d), want (2, 3, 2)", twoCalls, readCalls, noRowCalls)
++		}
++	})
++
++	t.Run("subagent stays folded with winning parent", func(t *testing.T) {
++		setup(t)
++		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++		ownDir := AgyDir()
++		slot := filepath.Join(orcaConfigAgyRoot(t), "3117f7c55f3c85503cea350bcb485296")
++		copyTree(t, "testdata/agy-sessions", ownDir)
++		putAgySubagents(t, ownDir)
++		copyTree(t, ownDir, slot)
++
++		// Parent agyTwoTurns continues in Orca while its finished subagent
++		// agyChild stays identical in both stores.
++		appendAgyTurn(t, filepath.Join(slot, "brain", agyTwoTurns, ".system_generated", "logs", "transcript_full.jsonl"))
++		Reset()
++
++		ss := List(0)
++		if n := count(ss, "agy"); n != 4 {
++			t.Fatalf("want 4 agy sessions (3 + orphan), got %d: %+v", n, ss)
++		}
++		for _, s := range ss {
++			if s.Agent == "agy" && (agyConversationIDIs(s.ID, agyChild) || agyConversationIDIs(s.ID, agyGrandchild)) {
++				t.Fatalf("subagent orphaned during dedup: %+v", s)
++			}
++		}
++		two := findAgyConversation(t, ss, agyTwoTurns)
++		if !strings.HasPrefix(two.ID, "orca-") || len(two.Subagents) != 2 {
++			t.Fatalf("winning parent = %+v, want Orca session with 2 folded subagents", two)
++		}
++		childCalls := 0
++		for _, c := range Calls(time.Time{}) {
++			if c.Agent == "agy" && agyConversationIDIs(c.Session, agyChild) {
++				if !strings.HasPrefix(c.Session, "orca-") {
++					t.Errorf("subagent call session = %q, want Orca store of winning parent", c.Session)
++				}
++				childCalls++
++			}
++		}
++		if childCalls != 2 {
++			t.Errorf("subagent agyChild calls = %d, want 2 (counted once)", childCalls)
++		}
++	})
++
++	t.Run("duplicate across two Orca slots keeps fresher slot once", func(t *testing.T) {
++		setup(t)
++		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++		root := orcaConfigAgyRoot(t)
++		slot1 := filepath.Join(root, "49ac0414a899f9e7e10e1c76ea6b66ee")
++		slot2 := filepath.Join(root, "4c3602439879f9b6b9e2e94f0611f210")
++		copyTree(t, "testdata/agy-sessions", slot1)
++		copyTree(t, "testdata/agy-sessions", slot2)
++		appendAgyTurn(t, filepath.Join(slot2, "brain", agyRead, ".system_generated", "logs", "transcript_full.jsonl"))
++		Reset()
++
++		ss := List(0)
++		if n := count(ss, "agy"); n != 3 {
++			t.Fatalf("want 3 deduplicated agy sessions across two Orca slots, got %d: %+v", n, ss)
++		}
++		read := findAgyConversation(t, ss, agyRead)
++		if !strings.HasPrefix(read.Path, slot2+string(filepath.Separator)) || read.Tokens.Input != 3222 {
++			t.Fatalf("agyRead = %+v, want larger slot2 copy", read)
++		}
++		readCalls := 0
++		for _, c := range Calls(time.Time{}) {
++			if c.Agent == "agy" && agyConversationIDIs(c.Session, agyRead) {
++				readCalls++
++			}
++		}
++		if readCalls != 3 {
++			t.Errorf("agyRead calls across two slots = %d, want 3 (counted once)", readCalls)
++		}
++	})
++}
++
++// Orca falls back to ~/.gemini/sessions/<32-hex> when userData and ~/.gemini
++// sit on different Windows drives. Only 32-hex slot directories holding agy
++// data should be read there; unrelated directories must be ignored.
++func TestOrcaAgyFallbackGeminiSessions(t *testing.T) {
++	setup(t)
++	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++	home, err := os.UserHomeDir()
++	if err != nil {
++		t.Fatal(err)
++	}
++	fallbackRoot := filepath.Join(home, ".gemini", "sessions")
++	validSlot := filepath.Join(fallbackRoot, "0123456789abcdef0123456789abcdef")
++	copyTree(t, "testdata/agy-sessions", validSlot)
++
++	// Non-hex directory with agy files: must be ignored in ~/.gemini/sessions.
++	decoyNonHex := filepath.Join(fallbackRoot, "not-an-orca-slot")
++	copyTree(t, "testdata/agy", decoyNonHex)
++
++	// 32-hex directory with unrelated content (no brain/ or summaries db).
++	decoyEmpty := filepath.Join(fallbackRoot, "fedcba9876543210fedcba9876543210")
++	if err := os.MkdirAll(decoyEmpty, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(decoyEmpty, "notes.txt"), []byte("x"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	Reset()
++
++	ss := List(0)
++	if n := count(ss, "agy"); n != 3 {
++		t.Fatalf("want 3 agy sessions from valid fallback slot only, got %d: %+v", n, ss)
++	}
++	for _, id := range []string{agyTwoTurns, agyRead, agyNoRow} {
++		s := findAgyConversation(t, ss, id)
++		if !strings.HasPrefix(s.ID, "orca-") || !s.ReadOnly || s.Resume != "" {
++			t.Errorf("fallback session %s = %+v", id, s)
++		}
++	}
++	if slices.ContainsFunc(ss, func(s Session) bool { return agyConversationIDIs(s.ID, "2b0e6c1a-1d3e-4f6a-9a51-0f1c2d3e4f5a") }) {
++		t.Fatal("read non-hex decoy directory under ~/.gemini/sessions")
++	}
++	if !slices.Contains(Found(), "agy") {
++		t.Errorf("Found() = %v, want agy for fallback slot", Found())
++	}
++	dirs := Dirs()
++	if !slices.ContainsFunc(dirs, func(d string) bool { return sameDir(d, fallbackRoot) }) {
++		t.Errorf("Dirs() = %v, want collapsed fallback root %s", dirs, fallbackRoot)
++	}
++	if slices.ContainsFunc(dirs, func(d string) bool { return sameDir(d, validSlot) }) {
++		t.Errorf("Dirs() leaked individual fallback slot %s: %v", validSlot, dirs)
++	}
++}
++
++// Deleting an Orca chat slot must evict its conversation_summaries.db entry
++// from agySummaries so long-running processes do not leak memory per chat.
++func TestOrcaAgySummaryCachePruned(t *testing.T) {
++	setup(t)
++	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
++	ownDir := AgyDir()
++	copyTree(t, "testdata/agy-sessions", ownDir)
++	root := orcaConfigAgyRoot(t)
++	slotKeep := filepath.Join(root, "3f2b3cd504c9e8c896f12945002d8624")
++	slotDrop := filepath.Join(root, "4176f50b7091d191a3e91781f211320d")
++	copyTree(t, "testdata/agy-sessions", slotKeep)
++	copyTree(t, "testdata/agy-sessions", slotDrop)
++	Reset()
++
++	List(0)
++	ownDB := filepath.Join(ownDir, "conversation_summaries.db")
++	keepDB := filepath.Join(slotKeep, "conversation_summaries.db")
++	dropDB := filepath.Join(slotDrop, "conversation_summaries.db")
++	hasCached := func(p string) bool {
++		agySummaries.Lock()
++		defer agySummaries.Unlock()
++		_, ok := agySummaries.read[p]
++		return ok
++	}
++	if !hasCached(ownDB) || !hasCached(keepDB) || !hasCached(dropDB) {
++		t.Fatalf("before delete: cached=(own=%v keep=%v drop=%v), want all true", hasCached(ownDB), hasCached(keepDB), hasCached(dropDB))
++	}
++
++	if err := os.RemoveAll(slotDrop); err != nil {
++		t.Fatal(err)
++	}
++	List(0)
++	if hasCached(dropDB) {
++		t.Fatalf("deleted Orca slot %s still cached in agySummaries.read", dropDB)
++	}
++	if !hasCached(ownDB) || !hasCached(keepDB) {
++		t.Fatalf("pruning dropped live summaries: own=%v keep=%v", hasCached(ownDB), hasCached(keepDB))
++	}
++
++	// Removing conversation_summaries.db inside a remaining slot also evicts its cache entry.
++	if err := os.Remove(keepDB); err != nil {
++		t.Fatal(err)
++	}
++	List(0)
++	if hasCached(keepDB) {
++		t.Fatalf("deleted summary DB %s still cached in agySummaries.read", keepDB)
++	}
++}
+diff --git a/internal/sessions/sessions.go b/internal/sessions/sessions.go
+index dd647d255c..034ff0422d 100644
+--- a/internal/sessions/sessions.go
++++ b/internal/sessions/sessions.go
+@@ -1246,6 +1246,14 @@ func Dirs() []string {
+ 	for _, d := range agySessionDirs() {
+ 		dirs = append(dirs, struct{ dir, sessions string }{d, filepath.Join(d, "brain")})
+ 	}
++	// Orca creates one slot directory per chat, so report each active parent
++	// root once rather than emitting every slot.
++	ownAgyInfo, _ := os.Stat(AgyDir())
++	for _, root := range orcaAgyRoots() {
++		if orcaAgyRootHasData(root, ownAgyInfo) {
++			dirs = append(dirs, struct{ dir, sessions string }{root.dir, root.dir})
++		}
++	}
+ 	for _, d := range dirs {
+ 		if _, err := os.Stat(d.sessions); err != nil {
+ 			continue

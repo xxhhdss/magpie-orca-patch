@@ -1,0 +1,206 @@
+name: Build Patched Magpie (Windows amd64)
+
+on:
+  schedule:
+    # Check every 6 hours for new upstream releases
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream tag to build (leave empty for latest yetone/magpie-releases)'
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Rebuild even if a release for this upstream tag already exists'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-windows
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Resolve target upstream release tag
+        id: target
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.upstream_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api repos/yetone/magpie-releases/releases/latest --jq '.tag_name')
+          fi
+          WINVER="${TAG#v}"
+          PATCH_TAG="${TAG}-orca9420"
+          echo "upstream_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "winver=${WINVER}" >> "$GITHUB_OUTPUT"
+          echo "patch_tag=${PATCH_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Target upstream tag: ${TAG} -> release tag: ${PATCH_TAG}"
+
+          if [ "${{ github.event.inputs.force_rebuild }}" != "true" ]; then
+            if gh release view "${PATCH_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release ${PATCH_TAG} already exists; skipping build."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Shallow clone upstream yetone/magpie
+        if: steps.target.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ steps.target.outputs.upstream_tag }}" https://github.com/yetone/magpie.git upstream
+          git -C upstream log -1 --oneline
+
+      - name: Check whether #9420 is already merged upstream
+        id: merged
+        if: steps.target.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          if grep -rq 'agy-sessions' upstream/internal/sessions/; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream ${{ steps.target.outputs.upstream_tag }} already includes agy-sessions support!"
+          else
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream ${{ steps.target.outputs.upstream_tag }} does not include agy-sessions yet."
+          fi
+
+      - name: Publish upstream-merged marker if #9420 landed
+        if: steps.target.outputs.skip != 'true' && steps.merged.outputs.merged == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cat > out/meta.json <<EOF
+          {
+            "merged": true,
+            "upstream_tag": "${{ steps.target.outputs.upstream_tag }}",
+            "version": "${{ steps.target.outputs.winver }}",
+            "patch_issue": "yetone/magpie#9420"
+          }
+          EOF
+          MARKER_TAG="upstream-merged-${{ steps.target.outputs.upstream_tag }}"
+          gh release create "${MARKER_TAG}" out/meta.json \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Upstream merged #9420 (${{ steps.target.outputs.upstream_tag }})" \
+            --notes "Upstream yetone/magpie ${{ steps.target.outputs.upstream_tag }} now includes Orca agy-sessions support (#9420). Local updater will switch back to official signed releases automatically." \
+            --latest
+          echo "Published upstream-merged marker release: ${MARKER_TAG}"
+
+      - name: Apply #9420 Orca agy-sessions patch
+        if: steps.target.outputs.skip != 'true' && steps.merged.outputs.merged == 'false'
+        run: |
+          set -euo pipefail
+          if git -C upstream apply --check "$GITHUB_WORKSPACE/patches/9420-orca-agy.patch"; then
+            git -C upstream apply "$GITHUB_WORKSPACE/patches/9420-orca-agy.patch"
+          else
+            echo "Direct apply had context drift; attempting 3-way apply..."
+            git -C upstream apply --3way "$GITHUB_WORKSPACE/patches/9420-orca-agy.patch"
+          fi
+          git -C upstream status --short
+
+      - name: Setup Go matching upstream go.mod
+        if: steps.target.outputs.skip != 'true' && steps.merged.outputs.merged == 'false'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/go.mod
+          cache: true
+          cache-dependency-path: upstream/go.sum
+
+      - name: Run Orca agy unit tests and Windows vet
+        if: steps.target.outputs.skip != 'true' && steps.merged.outputs.merged == 'false'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          go test -v -count=1 -run TestOrcaAgy ./internal/sessions
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./internal/sessions
+
+      - name: Build Windows amd64 release binary
+        if: steps.target.outputs.skip != 'true' && steps.merged.outputs.merged == 'false'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          WINVER="${{ steps.target.outputs.winver }}"
+          BUILD_VER="${WINVER}-orca9420-dirty"
+
+          echo "Packing GUI assets..."
+          go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+
+          echo "Fetching embedded ConPTY pair..."
+          go run ./build/conpty
+
+          echo "Generating Windows resource syso..."
+          go run github.com/tc-hib/go-winres@v0.3.3 make \
+            --in build/windows/winres.json \
+            --arch amd64 \
+            --out rsrc \
+            --file-version "${WINVER}" \
+            --product-version "${WINVER}"
+
+          echo "Building .com launcher..."
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -trimpath -buildvcs=false -ldflags="-s -w" \
+            -o internal/update/launcher-amd64.com ./internal/update/launcher
+
+          mkdir -p ../out
+          echo "Building magpie-windows-amd64.exe (${BUILD_VER})..."
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -tags "production,comlauncher,packedassets,conptypair,grpcnotrace" \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${BUILD_VER} -H windowsgui" \
+            -o ../out/magpie-windows-amd64.exe .
+
+          cp internal/update/launcher-amd64.com ../out/magpie.com
+
+          cd ../out
+          sha256sum magpie-windows-amd64.exe magpie.com > SHA256SUMS
+          cat SHA256SUMS
+
+          cat > meta.json <<EOF
+          {
+            "merged": false,
+            "upstream_tag": "${{ steps.target.outputs.upstream_tag }}",
+            "version": "${BUILD_VER}",
+            "patch_issue": "yetone/magpie#9420",
+            "patch_commit": "c2b7b38531f4b0c350d85fa08d064ac5aa412247"
+          }
+          EOF
+
+      - name: Publish GitHub Release
+        if: steps.target.outputs.skip != 'true' && steps.merged.outputs.merged == 'false'
+        run: |
+          set -euo pipefail
+          PATCH_TAG="${{ steps.target.outputs.patch_tag }}"
+          if gh release view "${PATCH_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release delete "${PATCH_TAG}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag
+          fi
+          gh release create "${PATCH_TAG}" \
+            out/magpie-windows-amd64.exe \
+            out/magpie.com \
+            out/SHA256SUMS \
+            out/meta.json \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "magpie ${{ steps.target.outputs.upstream_tag }} + Orca #9420 patch" \
+            --notes "Automated Windows amd64 build of \`yetone/magpie\` \`${{ steps.target.outputs.upstream_tag }}\` with community patch for [#9420](https://github.com/yetone/magpie/issues/9420) (Orca \`agy-sessions\` usage & session discovery)." \
+            --latest
+
+      - name: Prune older releases (keep latest 5)
+        if: steps.target.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          OLD_TAGS=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 50 --json tagName --jq '.[5:][].tagName')
+          for t in $OLD_TAGS; do
+            echo "Pruning old release: $t"
+            gh release delete "$t" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag || true
+          done
